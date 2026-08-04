@@ -1,225 +1,221 @@
 const TelegramBot = require('node-telegram-bot-api');
 const express = require('express');
 
+// الـ Token الخاص بك ومعرفك الشخصي
 const token = '8790807471:AAHUURdmIp2TVEKC3guv1ntVsyCVH7hGdvU';
 const ADMIN_CHAT_ID = '882255824';
 
 const bot = new TelegramBot(token, { polling: true });
+
+// إعداد سيرفر الـ Express لاستقبال طلبات تطبيق الأندرويد
 const app = express();
 app.use(express.json());
 
-// قواعد البيانات المؤقتة
-const activationKeys = new Map(); // الكواد
-const devices = new Map();        // الأجهزة المفعلة (deviceId -> { expiryDate, days })
-const pendingDevices = new Map(); // مؤقت للأزرار
+// قواعد بيانات مؤقتة في الذاكرة لتخزين الأكواد والأجهزة
+const activationKeys = new Map(); // كود -> { days, durationMillis, createdAt }
+const devices = new Map();        // deviceId -> { isActivated, expiryDate, note }
 
-// --- 1. جزء الـ API ليتواصل التطبيق مع البوت مباشرة ---
-app.post('/api/verify', (req, res) => {
-  const { deviceId, code } = req.body;
+// ==================== أواَمْر بوت التليجرام للأدمن ====================
 
-  if (!deviceId) {
-    return res.status(400).json({ status: false, message: 'Device ID is required' });
-  }
-
-  // أ. التحقق إذا كان الجهاز محظوراً
-  const deviceData = devices.get(deviceId);
-  if (deviceData && deviceData.isBlocked) {
-    return res.json({ status: false, message: 'هذا الجهاز محظور من الإدارة.' });
-  }
-
-  // ب. التحقق إذا كان الجهاز مفعل مسبقاً ولم ينتهِ وقته
-  if (deviceData && deviceData.expiryDate > Date.now()) {
-    const remainingDays = Math.ceil((deviceData.expiryDate - Date.now()) / (1000 * 60 * 60 * 24));
-    return res.json({ 
-      status: true, 
-      message: 'الجهاز مفعل بنجاح', 
-      expiresInDays: remainingDays 
-    });
-  }
-
-  // ج. إذا تم إرسال كود تفعيل جديد لتشغيله
-  if (code) {
-    const keyData = activationKeys.get(code.trim());
-    if (!keyData) {
-      return res.json({ status: false, message: 'الكود غير صحيح.' });
-    }
-    if (keyData.isUsed) {
-      return res.json({ status: false, message: 'هذا الكود مستخدم من قبل.' });
-    }
-
-    // تفعيل الكود وربطه بالجهاز
-    const expiryDate = Date.now() + keyData.durationMillis;
-    devices.set(deviceId, {
-      isActivated: true,
-      expiryDate: expiryDate,
-      days: keyData.days,
-      isBlocked: false
-    });
-
-    keyData.isUsed = true;
-    keyData.usedByDevice = deviceId;
-
-    // تنبيه الأدمن عبر تليجرام بعملية تفعيل ناجحة من التطبيق
-    bot.sendMessage(ADMIN_CHAT_ID, 
-      `🔔 **تم تفعيل جهاز جديد عبر التطبيق!**\n\n` +
-      `📱 الجهاز: \`${deviceId}\`\n` +
-      `🔑 الكود: \`${code}\`\n` +
-      `⏳ المدة: ${keyData.days} يوم`, 
-      { parse_mode: 'Markdown' }
-    );
-
-    return res.json({ 
-      status: true, 
-      message: 'تم تفعيل الكود بنجاح!', 
-      expiresInDays: keyData.days 
-    });
-  }
-
-  return res.json({ status: false, message: 'يرجى إدخال كود التفعيل.' });
-});
-
-// تشغيل سيرفر الويب على بورت Render
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Web server is running on port ${PORT}`);
-});
-
-// --- 2. أداء بوت تليجرام والأزرار التفاعلية ---
+// رسالة البدء والترحيب
 bot.onText(/\/start/, (msg) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
   
   bot.sendMessage(msg.chat.id, 
-    "أهلاً بك يا بطل في لوحة التحكم الاحترافية 🚀\n\n" +
-    "📌 **طريقة التفعيل السريع:**\n" +
-    "فقط قم بإرسال **Device ID** الخاص بالجهاز هنا، وسيعرض لك البوت أزرار المدة لتفعيله فوراً بضغطة زر!\n\n" +
+    "أهلاً بك يا بطل في لوحة التحكم الكاملة عبر البوت 🚀\n\n" +
     "الأوامر المتاحة:\n" +
-    "🔹 `/gen [الأيام]` - توليد كود (مثال: `/gen 30`)\n" +
+    "🔹 `/gen [الأيام]` - توليد كود (مثال: `/gen 30` أو `/gen 365`)\n" +
+    "🔹 `/custom [الكود] [الأيام]` - توليد كود مخصص (مثال: `/custom MYCODE 15`)\n" +
+    "🔹 `/delete [الكود]` - حذف كود معين\n" +
     "🔹 `/block [DeviceID]` - حظر جهاز\n" +
-    "🔹 `/unblock [DeviceID]` - إلغاء حظر\n" +
-    "🔹 `/list` - عرض الأكواد"
+    "🔹 `/unblock [DeviceID]` - إلغاء حظر جهاز\n" +
+    "🔹 `/activate [DeviceID] [الأيام]` - تفعيل جهاز مباشرة (من يوم إلى سنة)\n" +
+    "🔹 `/list` - عرض الأكواد النشطة حالياً"
   );
 });
 
-// استقبال Device ID وإظهار الأزرار
-bot.on('message', (msg) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  if (!msg.text || msg.text.startsWith('/')) return;
-
-  const deviceId = msg.text.trim();
-  pendingDevices.set(msg.chat.id, deviceId);
-
-  bot.sendMessage(msg.chat.id, 
-    `📱 الجهاز المطلوب تفعيله:\n\`${deviceId}\`\n\nاختر مدة التفعيل المباشر:`, 
-    {
-      parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '⚡ 3 أيام', callback_data: 'days_3' },
-            { text: '⚡ 7 أيام', callback_data: 'days_7' },
-            { text: '⭐ 30 يوم', callback_data: 'days_30' }
-          ],
-          [
-            { text: '🔥 90 يوم', callback_data: 'days_90' },
-            { text: '👑 365 يوم (سنة)', callback_data: 'days_365' }
-          ]
-        ]
-      }
-    }
-  );
-});
-
-// معالجة الضغط على الأزرار
-bot.on('callback_query', (query) => {
-  const chatId = query.message.chat.id;
-  if (chatId.toString() !== ADMIN_CHAT_ID) return;
-
-  const data = query.data;
-  const deviceId = pendingDevices.get(chatId);
-
-  if (!deviceId) {
-    bot.answerCallbackQuery(query.id, { text: '❌ انتهت الصلاحية، أرسل Device ID من جديد.' });
-    return;
-  }
-
-  const days = parseInt(data.replace('days_', ''));
-  const durationMillis = days * 24 * 60 * 60 * 1000;
-  const expiryDate = Date.now() + durationMillis;
-  
-  devices.set(deviceId, {
-    isActivated: true,
-    expiryDate: expiryDate,
-    days: days,
-    isBlocked: false
-  });
-
-  const code = "RAYEQ-" + Math.random().toString(36).substring(2, 8).toUpperCase();
-  activationKeys.set(code, {
-    days: days,
-    durationMillis: durationMillis,
-    isUsed: true,
-    usedByDevice: deviceId
-  });
-
-  bot.editMessageText(
-    `✅ **تم تفعيل الجهاز بنجاح!**\n\n` +
-    `📱 الجهاز: \`${deviceId}\`\n` +
-    `⏳ المدة: ${days} يوم\n` +
-    `🔑 كود التوثيق: \`${code}\``,
-    {
-      chat_id: chatId,
-      message_id: query.message.message_id,
-      parse_mode: 'Markdown'
-    }
-  );
-
-  pendingDevices.delete(chatId);
-  bot.answerCallbackQuery(query.id, { text: 'تم التفعيل بنجاح ✅' });
-});
-
-// توليد كود يدوي
+// 1. توليد كود عشوائي
 bot.onText(/\/gen (\d+)/, (msg, match) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
   const days = parseInt(match[1]);
+  if (days < 1 || days > 365) {
+    return bot.sendMessage(msg.chat.id, "❌ المدة يجب أن تكون بين 1 يوم و 365 يوم (سنة كاملة).");
+  }
+
   const randomCode = "RAYEQ-" + Math.random().toString(36).substring(2, 8).toUpperCase();
   const durationMillis = days * 24 * 60 * 60 * 1000;
 
-  activationKeys.set(randomCode, { days, durationMillis, isUsed: false, usedByDevice: "" });
-  bot.sendMessage(msg.chat.id, `✅ تم توليد الكود:\n\`${randomCode}\` (${days} يوم)`, { parse_mode: 'Markdown' });
+  activationKeys.set(randomCode, {
+    days: days,
+    durationMillis: durationMillis,
+    createdAt: Date.now()
+  });
+
+  bot.sendMessage(msg.chat.id, 
+    `✅ **تم توليد الكود بنجاح!**\n\n` +
+    `🔑 الكود: \`${randomCode}\`\n` +
+    `⏳ المدة: ${days} يوم`, 
+    { parse_mode: 'Markdown' }
+  );
 });
 
-// حظر جهاز
+// 2. توليد كود مخصص
+bot.onText(/\/custom (\S+) (\d+)/, (msg, match) => {
+  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
+  const customCode = match[1].trim();
+  const days = parseInt(match[2]);
+
+  if (days < 1 || days > 365) {
+    return bot.sendMessage(msg.chat.id, "❌ المدة يجب أن تكون بين 1 يوم و 365 يوم.");
+  }
+
+  const durationMillis = days * 24 * 60 * 60 * 1000;
+
+  activationKeys.set(customCode, {
+    days: days,
+    durationMillis: durationMillis,
+    createdAt: Date.now()
+  });
+
+  bot.sendMessage(msg.chat.id, 
+    `✅ **تم إنشاء الكود المخصص بنجاح!**\n\n` +
+    `🔑 الكود: \`${customCode}\`\n` +
+    `⏳ المدة: ${days} يوم`, 
+    { parse_mode: 'Markdown' }
+  );
+});
+
+// 3. حذف كود يدوياً
+bot.onText(/\/delete (.+)/, (msg, match) => {
+  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
+  const code = match[1].trim();
+  if (activationKeys.has(code)) {
+    activationKeys.delete(code);
+    bot.sendMessage(msg.chat.id, `🗑️ تم حذف الكود \`${code}\` بنجاح.`, { parse_mode: 'Markdown' });
+  } else {
+    bot.sendMessage(msg.chat.id, `❌ الكود غير موجود.`);
+  }
+});
+
+// 4. حظر جهاز
 bot.onText(/\/block (.+)/, (msg, match) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
   const deviceId = match[1].trim();
-  if (devices.has(deviceId)) {
-    devices.get(deviceId).isBlocked = true;
-  } else {
-    devices.set(deviceId, { isBlocked: true, expiryDate: 0 });
-  }
-  bot.sendMessage(msg.chat.id, `🚫 تم حظر الجهاز:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
+  devices.set(deviceId, { isActivated: false, expiryDate: 0, note: "محظور بواسطة الأدمن" });
+  bot.sendMessage(msg.chat.id, `🚫 تم حظر الجهاز بنجاح:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
 });
 
-// إلغاء حظر جهاز
+// 5. إلغاء حظر جهاز
 bot.onText(/\/unblock (.+)/, (msg, match) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
   const deviceId = match[1].trim();
   if (devices.has(deviceId)) {
-    devices.get(deviceId).isBlocked = false;
+    const dev = devices.get(deviceId);
+    dev.isActivated = true;
+  } else {
+    devices.set(deviceId, { isActivated: true, expiryDate: Date.now() + (30 * 24 * 60 * 60 * 1000), note: "مفعل" });
   }
-  bot.sendMessage(msg.chat.id, `✅ تم إلغاء حظر الجهاز:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
+  bot.sendMessage(msg.chat.id, `✅ تم إلغاء الحظر وتفعيل الجهاز:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
 });
 
-// قائمة الأكواد
+// 6. تفعيل جهاز مباشرة
+bot.onText(/\/activate (\S+) (\d+)/, (msg, match) => {
+  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  
+  const deviceId = match[1].trim();
+  const days = parseInt(match[2]);
+  
+  const expiryDate = Date.now() + (days * 24 * 60 * 60 * 1000);
+  devices.set(deviceId, {
+    isActivated: true,
+    expiryDate: expiryDate,
+    note: `تفعيل مباشر لمدة ${days} يوم`
+  });
+
+  bot.sendMessage(msg.chat.id, 
+    `⚡ **تم تفعيل الجهاز بنجاح!**\n\n` +
+    `📱 الجهاز: \`${deviceId}\`\n` +
+    `⏳ المدة: ${days} يوم`, 
+    { parse_mode: 'Markdown' }
+  );
+});
+
+// 7. عرض قائمة الأكواد المتوفرة
 bot.onText(/\/list/, (msg) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  if (activationKeys.size === 0) return bot.sendMessage(msg.chat.id, "📭 لا توجد أكواد.");
 
-  let text = "📋 **الأكواد المسجلة:**\n\n";
+  if (activationKeys.size === 0) {
+    return bot.sendMessage(msg.chat.id, "📭 لا توجد أكواد مولدة حالياً.");
+  }
+
+  let text = "📋 **قائمة الأكواد المتاحة:**\n\n";
   activationKeys.forEach((data, code) => {
-    text += `🔑 \`${code}\` (${data.days} يوم) - ${data.isUsed ? '🔴 مفعل لـ ' + data.usedByDevice : '🟢 متاح'}\n`;
+    text += `🔑 \`${code}\` (${data.days} يوم)\n`;
   });
+
   bot.sendMessage(msg.chat.id, text, { parse_mode: 'Markdown' });
 });
 
-console.log("Pro Bot & API running successfully...");
+
+// ==================== السيرفر (API) لتطبيق الأندرويد ====================
+
+app.post('/api/verify', (req, res) => {
+    const { deviceId, code } = req.body;
+
+    if (!deviceId) {
+        return res.json({ status: false, message: "معرف الجهاز مفقود" });
+    }
+
+    // 1. التحقق مما إذا كان الجهاز محظوراً
+    const deviceData = devices.get(deviceId);
+    if (deviceData && deviceData.isActivated === false) {
+        return res.json({ status: false, message: "هذا الجهاز محظور من استخدام التطبيق." });
+    }
+
+    // 2. إذا تم إرسال deviceId فقط (فحص الاشتراك الحالي من MainActivity)
+    if (!code) {
+        if (deviceData && deviceData.isActivated && deviceData.expiryDate > Date.now()) {
+            const remainingMillis = deviceData.expiryDate - Date.now();
+            const daysLeft = Math.ceil(remainingMillis / (1000 * 60 * 60 * 24));
+            return res.json({ status: true, daysLeft: daysLeft });
+        } else {
+            return res.json({ status: false, message: "انتهت صلاحية الاشتراك أو الجهاز غير مفعل" });
+        }
+    }
+
+    // 3. إذا أرسل المستخدم كود تفعيل (من ActivationActivity)
+    const keyData = activationKeys.get(code);
+    if (!keyData) {
+        return res.json({ status: false, message: "كود التفعيل غير صحيح أو تم استخدامه مسبقاً!" });
+    }
+
+    // حساب تاريخ انتهاء الصلاحية الجديد
+    const expiryDate = Date.now() + keyData.durationMillis;
+
+    // حذف الكود فوراً من الذاكرة لكي لا يمكن استخدامه مرة أخرى
+    activationKeys.delete(code);
+
+    // تسجيل الجهاز وتفعيله
+    devices.set(deviceId, {
+        isActivated: true,
+        expiryDate: expiryDate,
+        note: `تم التفعيل بواسطة الكود: ${code}`
+    });
+
+    return res.json({
+        status: true,
+        message: `تم التفعيل بنجاح لمدة ${keyData.days} يوم!`,
+        daysLeft: keyData.days
+    });
+});
+
+// تشغيل السيرفر على البورت الذي يحدده Render
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+    console.log(`Bot running successfully and API Server is listening on port ${PORT}...`);
+});
