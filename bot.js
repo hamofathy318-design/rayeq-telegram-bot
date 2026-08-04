@@ -1,160 +1,144 @@
 const TelegramBot = require('node-telegram-bot-api');
 
-// الـ Token الخاص بك ومعرفك الشخصي
 const token = '8790807471:AAHUURdmIp2TVEKC3guv1ntVsyCVH7hGdvU';
 const ADMIN_CHAT_ID = '882255824';
 
 const bot = new TelegramBot(token, { polling: true });
 
-// قواعد بيانات مؤقتة في الذاكرة لتخزين الأكواد والأجهزة
-const activationKeys = new Map(); // كود -> { days, expiresAt, isUsed, usedByDevice }
-const devices = new Map();        // deviceId -> { isActivated, expiryDate, note }
+const activationKeys = new Map(); 
+const devices = new Map();        
+// مؤقت لحفظ الـ Device ID الذي أرسله الأدمن قبل اختيار الأيام
+const pendingDevices = new Map(); 
 
-// رسالة البدء والترحيب
 bot.onText(/\/start/, (msg) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
   
   bot.sendMessage(msg.chat.id, 
-    "أهلاً بك يا بطل في لوحة التحكم الكاملة عبر البوت 🚀\n\n" +
-    "الأوامر المتاحة:\n" +
-    "🔹 `/gen [الأيام]` - توليد كود (مثال: `/gen 30` أو `/gen 365`)\n" +
-    "🔹 `/custom [الكود] [الأيام]` - توليد كود مخصص (مثال: `/custom MYCODE 15`)\n" +
-    "🔹 `/delete [الكود]` - حذف كود معين\n" +
+    "أهلاً بك يا بطل في لوحة التحكم المحدثة 🚀\n\n" +
+    "📌 **طريقة الاستخدام السريعة:**\n" +
+    "فقط قم بإرسال **Device ID** الخاص بالأجهزة، وسيظهر لك بوت الأزرار لتختار مدة التفعيل فوراً بضغطة زر واحدة!\n\n" +
+    "الأوامر اليدوية المتاحة:\n" +
+    "🔹 `/gen [الأيام]` - توليد كود (مثال: `/gen 30`)\n" +
+    "🔹 `/delete [الكود]` - حذف كود\n" +
     "🔹 `/block [DeviceID]` - حظر جهاز\n" +
-    "🔹 `/unblock [DeviceID]` - إلغاء حظر جهاز\n" +
-    "🔹 `/activate [DeviceID] [الأيام]` - تفعيل جهاز مباشرة (من يوم إلى سنة)\n" +
-    "🔹 `/list` - عرض الأكواد النشطة حالياً"
+    "🔹 `/unblock [DeviceID]` - إلغاء حظر\n" +
+    "🔹 `/list` - عرض الأكواد"
   );
 });
 
-// 1. توليد كود عشوائي (من يوم حتى سنة، مثلاً /gen 1 أو /gen 365)
-bot.onText(/\/gen (\d+)/, (msg, match) => {
+// استقبال أي نص (لو كان Device ID) وعرض أزرار المدة له
+bot.on('message', (msg) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const days = parseInt(match[1]);
-  if (days < 1 || days > 365) {
-    return bot.sendMessage(msg.chat.id, "❌ المدة يجب أن تكون بين 1 يوم و 365 يوم (سنة كاملة).");
-  }
+  if (!msg.text || msg.text.startsWith('/')) return;
 
-  const randomCode = "RAYEQ-" + Math.random().toString(36).substring(2, 8).toUpperCase();
-  const durationMillis = days * 24 * 60 * 60 * 1000;
+  const deviceId = msg.text.trim();
+  pendingDevices.set(msg.chat.id, deviceId);
 
-  activationKeys.set(randomCode, {
-    days: days,
-    durationMillis: durationMillis,
-    isUsed: false,
-    usedByDevice: "",
-    createdAt: Date.now()
-  });
-
+  // إرسال رسالة مع أزرار تفاعلية لاختيار المدة
   bot.sendMessage(msg.chat.id, 
-    `✅ **تم توليد الكود بنجاح!**\n\n` +
-    `🔑 الكود: \`${randomCode}\`\n` +
-    `⏳ المدة: ${days} يوم`, 
-    { parse_mode: 'Markdown' }
+    `📱 الجهاز المرسل:\n\`${deviceId}\`\n\nاختر مدة التفعيل المطلوبة لهذا الجهاز:`, 
+    {
+      parse_mode: 'Markdown',
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '⚡ 3 أيام', callback_data: 'days_3' },
+            { text: '⚡ 7 أيام', callback_data: 'days_7' },
+            { text: '⚡ 15 يوم', callback_data: 'days_15' }
+          ],
+          [
+            { text: '⭐ 30 يوم (شهر)', callback_data: 'days_30' },
+            { text: '⭐ 90 يوم (3 شهور)', callback_data: 'days_90' }
+          ],
+          [
+            { text: '🔥 180 يوم (6 شهور)', callback_data: 'days_180' },
+            { text: '👑 365 يوم (سنة)', callback_data: 'days_365' }
+          ]
+        ]
+      }
+    }
   );
 });
 
-// 2. توليد كود مخصص (مثال: /custom VIPCODE 30)
-bot.onText(/\/custom (\S+) (\d+)/, (msg, match) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const customCode = match[1].trim();
-  const days = parseInt(match[2]);
+// التعامل مع الضغط على الأزرار
+bot.on('callback_query', (query) => {
+  const chatId = query.message.chat.id;
+  if (chatId.toString() !== ADMIN_CHAT_ID) return;
 
-  if (days < 1 || days > 365) {
-    return bot.sendMessage(msg.chat.id, "❌ المدة يجب أن تكون بين 1 يوم و 365 يوم.");
+  const data = query.data;
+  const deviceId = pendingDevices.get(chatId);
+
+  if (!deviceId) {
+    bot.answerCallbackQuery(query.id, { text: '❌ انتهت الصلاحية، أرسل Device ID من جديد.' });
+    return;
   }
 
-  const durationMillis = days * 24 * 60 * 60 * 1000;
-
-  activationKeys.set(customCode, {
-    days: days,
-    durationMillis: durationMillis,
-    isUsed: false,
-    usedByDevice: "",
-    createdAt: Date.now()
-  });
-
-  bot.sendMessage(msg.chat.id, 
-    `✅ **تم إنشاء الكود المخصص بنجاح!**\n\n` +
-    `🔑 الكود: \`${customCode}\`\n` +
-    `⏳ المدة: ${days} يوم`, 
-    { parse_mode: 'Markdown' }
-  );
-});
-
-// 3. حذف كود (مثال: /delete RAYEQ-1234AB)
-bot.onText(/\/delete (.+)/, (msg, match) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const code = match[1].trim();
-  if (activationKeys.has(code)) {
-    activationKeys.delete(code);
-    bot.sendMessage(msg.chat.id, `🗑️ تم حذف الكود \`${code}\` بنجاح.`, { parse_mode: 'Markdown' });
-  } else {
-    bot.sendMessage(msg.chat.id, `❌ الكود غير موجود.`);
-  }
-});
-
-// 4. حظر جهاز (مثال: /block DEV123)
-bot.onText(/\/block (.+)/, (msg, match) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const deviceId = match[1].trim();
-  devices.set(deviceId, { isActivated: false, note: "محظور بواسطة الأدمن" });
-  bot.sendMessage(msg.chat.id, `🚫 تم حظر الجهاز بنجاح:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
-});
-
-// 5. إلغاء حظر جهاز (مثال: /unblock DEV123)
-bot.onText(/\/unblock (.+)/, (msg, match) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const deviceId = match[1].trim();
-  if (devices.has(deviceId)) {
-    devices.get(deviceId).isActivated = true;
-  } else {
-    devices.set(deviceId, { isActivated: true, note: "مفعل" });
-  }
-  bot.sendMessage(msg.chat.id, `✅ تم إلغاء الحظر والتفعيل للجهاز:\n\`${deviceId}\``, { parse_mode: 'Markdown' });
-});
-
-// 6. تفعيل جهاز مباشرة لفترة معينة (مثال: /activate DEV123 30)
-bot.onText(/\/activate (\S+) (\d+)/, (msg, match) => {
-  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
-  
-  const deviceId = match[1].trim();
-  const days = parseInt(match[2]);
-  
+  const days = parseInt(data.replace('days_', ''));
   const expiryDate = Date.now() + (days * 24 * 60 * 60 * 1000);
+  
+  // حفظ التفعيل للجهاز
   devices.set(deviceId, {
     isActivated: true,
     expiryDate: expiryDate,
-    note: `تفعيل مباشر لمدة ${days} يوم`
+    note: `تفعيل لمدة ${days} يوم عبر الأزرار`
   });
 
-  bot.sendMessage(msg.chat.id, 
-    `⚡ **تم تفعيل الجهاز بنجاح!**\n\n` +
-    `📱 الجهاز: \`${deviceId}\`` +
-    `\n⏳ المدة: ${days} يوم`, 
-    { parse_mode: 'Markdown' }
+  // توليد كود خاص بهذا التفعيل للتوثيق
+  const code = "RAYEQ-" + Math.random().toString(36).substring(2, 8).toUpperCase();
+  activationKeys.set(code, {
+    days: days,
+    isUsed: true,
+    usedByDevice: deviceId
+  });
+
+  bot.editMessageText(
+    `✅ **تم التفعيل بنجاح عبر الأزرار!**\n\n` +
+    `📱 الجهاز: \`${deviceId}\`\n` +
+    `⏳ المدة: ${days} يوم\n` +
+    `🔑 الكود الموثق: \`${code}\``,
+    {
+      chat_id: chatId,
+      message_id: query.message.message_id,
+      parse_mode: 'Markdown'
+    }
   );
+
+  pendingDevices.delete(chatId);
+  bot.answerCallbackQuery(query.id, { text: 'تم التفعيل بنجاح ✅' });
 });
 
-// 7. عرض قائمة الأكواد المتوفرة
+// توليد كود يدوي
+bot.onText(/\/gen (\d+)/, (msg, match) => {
+  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  const days = parseInt(match[1]);
+  const randomCode = "RAYEQ-" + Math.random().toString(36).substring(2, 8).toUpperCase();
+
+  activationKeys.set(randomCode, { days: days, isUsed: false, usedByDevice: "" });
+  bot.sendMessage(msg.chat.id, `✅ الكود: \`${randomCode}\` (${days} يوم)`, { parse_mode: 'Markdown' });
+});
+
+// حذف كود
+bot.onText(/\/delete (.+)/, (msg, match) => {
+  if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  const code = match[1].trim();
+  if (activationKeys.has(code)) {
+    activationKeys.delete(code);
+    bot.sendMessage(msg.chat.id, `🗑️ تم حذف الكود \`${code}\``, { parse_mode: 'Markdown' });
+  } else {
+    bot.sendMessage(msg.chat.id, `❌ غير موجود.`);
+  }
+});
+
+// عرض الأكواد
 bot.onText(/\/list/, (msg) => {
   if (msg.chat.id.toString() !== ADMIN_CHAT_ID) return;
+  if (activationKeys.size === 0) return bot.sendMessage(msg.chat.id, "📭 لا توجد أكواد.");
 
-  if (activationKeys.size === 0) {
-    return bot.sendMessage(msg.chat.id, "📭 لا توجد أكواد مولدة حالياً.");
-  }
-
-  let text = "📋 **قائمة الأكواد المتاحة:**\n\n";
+  let text = "📋 **الأكواد المسجلة:**\n\n";
   activationKeys.forEach((data, code) => {
-    text += `🔑 \`${code}\` (${data.days} يوم) - ${data.isUsed ? '🔴 مستخدم' : '🟢 متاح'}\n`;
+    text += `🔑 \`${code}\` (${data.days} يوم) - ${data.isUsed ? '🔴 مفعل لـ ' + data.usedByDevice : '🟢 متاح'}\n`;
   });
-
   bot.sendMessage(msg.chat.id, text, { parse_mode: 'Markdown' });
 });
 
-console.log("Bot running successfully and ready for control...");
+console.log("Bot running with inline buttons support...");
